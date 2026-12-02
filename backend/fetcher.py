@@ -17,7 +17,8 @@ def get_completed_races(year: int, today=None) -> list[dict]:
     Compared by date only (not time) so a race that's still in progress
     today never gets fetched with partial results.
     """
-    schedule = fastf1.get_event_schedule(year)
+    with fastf1.Cache.disabled():
+        schedule = fastf1.get_event_schedule(year)
     today = today or datetime.date.today()
     races = []
     for _, event in schedule.iterrows():
@@ -168,3 +169,34 @@ def get_race_info(session) -> dict:
         "round": int(event["RoundNumber"]),
         "total_laps": int(session.laps["LapNumber"].max()),
     }
+
+
+def fetch_classification(year: int, round_number: int, *, sprint=False) -> dict:
+    """Source-awarded points/status without loading laps, weather or telemetry."""
+    from fastf1.ergast import Ergast
+    from data_utils import optional_int
+
+    client = Ergast()
+    method = client.get_sprint_results if sprint else client.get_race_results
+    with fastf1.Cache.disabled():
+        response = method(season=year, round=round_number, limit=100)
+    if not response.content or not response.is_complete or len(response.content) != 1:
+        raise ValueError(f"Complete classification unavailable for {year} round {round_number}")
+    event = response.description.iloc[0]
+    if int(event['season']) != year or int(event['round']) != round_number:
+        raise ValueError('Classification refers to a different event')
+    results = []
+    for row in response.content[0].to_dict('records'):
+        points = finite_number(row.get('points'))
+        position = optional_int(row.get('position'))
+        if points is None or position is None or position < 1:
+            raise ValueError('Classification has missing points or finishing positions')
+        code = row.get('driverCode')
+        status = row.get('status')
+        results.append({
+            'abbreviation': str(code) if code is not None and pd.notna(code) else None,
+            'full_name': f"{row['givenName']} {row['familyName']}",
+            'points': points, 'position': position,
+            'status': str(status) if status is not None and pd.notna(status) else None,
+        })
+    return {'date': event['raceDate'].date().isoformat(), 'results': results}

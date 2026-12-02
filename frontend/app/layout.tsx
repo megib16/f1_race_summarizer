@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { connection } from "next/server";
 import { Geist, Geist_Mono, Orbitron } from "next/font/google";
 import "./globals.css";
 
@@ -23,11 +24,13 @@ export const metadata: Metadata = {
   description: "F1 race results, lap-by-lap positions, tyre strategy and standings",
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  // Every HTML response needs its own nonce; never reuse static/cached HTML.
+  await connection();
   return (
     <html
       lang="en"

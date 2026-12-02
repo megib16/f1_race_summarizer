@@ -26,3 +26,18 @@
   warning with retry backoff; failed race ingestion exits nonzero.
 - No model API key is required by the scheduled pipeline or the web service.
   Written summaries remain absent from the dashboard.
+
+## Additional security configuration
+
+- Set `ALLOWED_HOSTS` to the API's public hostname(s), without scheme or port.
+  Render's built-in `RENDER_EXTERNAL_HOSTNAME` is the default when available.
+  Configure any custom domain explicitly. Production no longer trusts arbitrary hosts.
+- Production CORS has no implicit localhost origin: provide `FRONTEND_URL` for
+  browser access. Public origins must use HTTPS; Compose explicitly allows loopback.
+- PostgreSQL connections require TLS in production. Prefer `verify-full` with
+  the provider CA for external connections; `require` alone does not verify identity.
+- `/health` is liveness; `/ready` is database readiness. The Render probe uses `/ready`.
+- Keep nonce-bearing frontend HTML private/no-store at proxies/CDNs. It now renders
+  per request; the previous static HTML cache configuration must not be retained.
+- Apply shared/edge rate limits and use a read-only API DB role with a separate
+  migration step where supported. See `docs/security.md` for current constraints.

@@ -3,11 +3,19 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
-    command: ["sh", "-c", "python migrate.py && exec uvicorn api:app --host 0.0.0.0 --port 8000"]
+    command: ["sh", "-c", "python migrate.py && exec uvicorn api:app --host 0.0.0.0 --port 8000 --limit-concurrency 64 --timeout-keep-alive 5 --backlog 128 --no-server-header"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
     ports:
       - "127.0.0.1:8000:8000"
     environment:
       - DATABASE_URL=sqlite:////app/data/f1_races.db
+      - ALLOWED_HOSTS=localhost,127.0.0.1,backend
+      - FRONTEND_URL=http://localhost:3000
     volumes:
       - race-data:/app/data
       - race-cache:/app/cache
@@ -18,11 +26,20 @@ services:
       dockerfile: frontend/Dockerfile
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
     ports:
       - "127.0.0.1:3000:3000"
+    volumes:
+      - frontend-cache:/app/.next/cache
     depends_on:
       - backend
 
 volumes:
   race-data:
   race-cache:
+  frontend-cache:

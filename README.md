@@ -21,7 +21,9 @@ Start the frontend from `frontend/` with `npm ci` and `npm run dev`.
 The frontend defaults to `http://localhost:8000`; production builds need
 `NEXT_PUBLIC_API_URL` set to the public API origin.
 
-To ingest or refresh completed races:
+Starting the API and frontend does not fetch new races. The daily GitHub job
+updates the database configured in its `DATABASE_URL` secret, not your local
+SQLite file. To ingest or refresh completed races locally:
 
 ```sh
 venv/bin/python backend/pipeline.py --year 2026
@@ -33,8 +35,12 @@ These commands use the network and update the selected database. No model API ke
 is needed. Empty classifications fail without replacing existing data. Recent or
 incomplete races refresh daily, older races weekly. Missing sprint loads use
 exponential backoff capped at one week. Legacy rows refresh on the next ingest.
-A refresh bypasses the FastF1 session cache to pick up upstream corrections and
-skips unused telemetry and race-control downloads.
+A refresh bypasses the FastF1 schedule and session caches to pick up upstream
+corrections and skips unused telemetry and race-control downloads. When timing
+data is unavailable, ingestion falls back to Jolpica classifications and fully
+paginated lap positions, validating them against each driver’s classified lap
+count. Weather and tyre-change data remain unknown until timing data is available;
+a fallback refresh preserves stored pit data.
 
 ## Database upgrades
 
@@ -113,3 +119,11 @@ uv pip compile backend/requirements-dev.in --python-version 3.11 --universal --g
 CI runs dependency audits for the frontend and locked backend runtime.
 
 Code boundaries and the process for adding migrations are documented in [docs/architecture.md](docs/architecture.md).
+
+Security controls, production host/origin settings, CSP rendering tradeoffs and
+remaining deployment checks are documented in [docs/security.md](docs/security.md).
+
+To restore awarded points in an older populated database without re-downloading
+laps, run `python backend/backfill_classifications.py --year 2026`, then refresh
+the dashboard. The command matches driver abbreviations, validates the event and
+participant list, and updates each race and its stored sprint atomically.

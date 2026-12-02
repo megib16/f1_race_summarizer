@@ -51,7 +51,7 @@ def store_circuit(db: Session, race_id: int, values: dict | None) -> None:
 
 
 def store_race(db: Session, *, year: int, payload: RacePayload, circuit: dict | None,
-               sprint: SprintPayload | None, has_sprint: bool, sprint_attempted: bool, today: date) -> int:
+               sprint: SprintPayload | None, has_sprint: bool, sprint_attempted: bool, today: date, preserve_pits: bool = False) -> int:
     existing = db.query(Race).filter(
         Race.date.like(f"{year}-%"), Race.round == payload.fields.round
     ).with_for_update().first()
@@ -68,6 +68,8 @@ def store_race(db: Session, *, year: int, payload: RacePayload, circuit: dict | 
     db.add(race)
     db.flush()
     for model, rows in ((PitStop, payload.pits), (DriverResult, payload.results), (LapPosition, payload.laps)):
+        if preserve_pits and model is PitStop:
+            continue
         db.query(model).filter(model.race_id == race.race_id).delete()
         db.add_all([model(race_id=race.race_id, **row.model_dump()) for row in rows])
     store_circuit(db, race.race_id, circuit)
