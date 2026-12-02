@@ -572,3 +572,41 @@ def test_invalid_source_identity_is_rejected_before_writing(monkeypatch, pipelin
     with pipeline_db() as db:
         assert db.query(Race).count() == 0
         assert db.query(DriverResult).count() == 0
+
+
+def test_timing_fallback_keeps_existing_pits(monkeypatch, pipeline_db):
+    from fastf1.core import DataNotLoadedError
+    from ingest_data import normalize_race
+    install_fake_fetcher(monkeypatch)
+    assert pipeline.run_pipeline(2026, 1)
+    session = pipeline.fetcher.load_session(2026, 1)
+    payload = normalize_race(
+        info=pipeline.fetcher.get_race_info(session), rows=pipeline.fetcher.get_race_results(session),
+        lap_data=pipeline.fetcher.get_lap_data(session), pits=[], fastest={},
+        weather={'air_temp': None, 'track_temp': None, 'rainfall': None},
+    )
+    def unavailable(_):
+        raise DataNotLoadedError('timing unavailable')
+    monkeypatch.setattr(pipeline.fetcher, 'get_race_info', unavailable)
+    monkeypatch.setattr(pipeline.classification_fallback, 'fetch_race', lambda *args: payload)
+    assert pipeline.run_pipeline(2026, 1)
+    with pipeline_db() as db:
+        assert db.query(Race).count() == 1
+        assert db.query(PitStop).count() == 1
+        assert db.query(LapPosition).count() == len(payload.laps)
+
+
+def test_reingest_uses_driver_codes_to_keep_championship_names_consistent(monkeypatch, pipeline_db):
+    install_fake_fetcher(monkeypatch)
+    assert pipeline.run_pipeline(2026, 1)
+    original = pipeline.fetcher.get_race_results
+    def renamed(session):
+        rows = original(session)
+        return [{**row, 'FullName': 'New feed alias'} if index == 0 else row
+                for index, row in enumerate(rows)]
+    with pipeline_db() as db:
+        expected = db.query(DriverResult).order_by(DriverResult.position).first().full_name
+    monkeypatch.setattr(pipeline.fetcher, 'get_race_results', renamed)
+    assert pipeline.run_pipeline(2026, 1)
+    with pipeline_db() as db:
+        assert db.query(DriverResult).order_by(DriverResult.position).first().full_name == expected

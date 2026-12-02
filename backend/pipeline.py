@@ -1,13 +1,16 @@
 import datetime
+from dataclasses import replace
 import sys
 
 import json
 
 import circuit
+import classification_fallback
+from fastf1.core import DataNotLoadedError
 import fetcher
 import logging
 from database import SessionLocal
-from models import Race, RaceMeta, CircuitMap, IngestState
+from models import Race, RaceMeta, CircuitMap, IngestState, DriverResult
 from ingest_data import normalize_race, normalize_sprint
 from race_store import store_race, store_circuit, replace_sprint
 
@@ -71,7 +74,18 @@ def _load_sprint(year, race):
         sprint_session = fetcher.load_sprint_session(year, race)
         if sprint_session is None:
             return None
-        return normalize_sprint(fetcher.get_sprint_results(sprint_session))
+        payload = normalize_sprint(fetcher.get_sprint_results(sprint_session))
+        if not payload.results:
+            payload = classification_fallback.fetch_sprint(year, race, sprint_session)
+        source = getattr(sprint_session, "results", None)
+        if source is not None and hasattr(source, "columns") and {"Abbreviation", "FullName"} <= set(source.columns):
+            names = _season_names(year)
+            aliases = {name: names.get(code, name) for code, name in zip(source["Abbreviation"], source["FullName"])}
+            payload = replace(payload, results=tuple(
+                row.model_copy(update={"full_name": aliases.get(row.full_name, row.full_name)})
+                for row in payload.results
+            ))
+        return payload
     except Exception as e:
         logger.warning("Sprint load failed for %s %s: %s", year, race, e)
         return None
@@ -139,6 +153,28 @@ def backfill_sprints(year, events, today=None) -> list:
     return pending
 
 
+def _season_names(year):
+    with SessionLocal() as db:
+        rows = db.query(DriverResult.abbreviation, DriverResult.full_name).join(Race).filter(
+            Race.date.like(f"{year}-%")
+        ).order_by(Race.date, Race.round, DriverResult.driver_id).all()
+    names = {}
+    for code, name in rows:
+        if code:
+            names.setdefault(code, name)
+    return names
+
+
+def canonicalize_names(payload, year):
+    """Keep one display name per driver code when upstream feeds use aliases."""
+    names = _season_names(year)
+    aliases = {row.full_name: names.get(row.abbreviation, row.full_name) for row in payload.results}
+    payload = replace(payload, results=tuple(
+        row.model_copy(update={"full_name": aliases[row.full_name]}) for row in payload.results
+    ))
+    return payload, aliases
+
+
 def run_pipeline(year, race, has_sprint=False, force_sprint=False, today=None) -> bool:
     """Download and normalize first, then save one race in an atomic transaction."""
     today = today or datetime.date.today()
@@ -146,16 +182,24 @@ def run_pipeline(year, race, has_sprint=False, force_sprint=False, today=None) -
         session = fetcher.load_session(year, race)
         if session is None:
             raise RuntimeError(f"could not load race session for {year} {race}")
-        info = fetcher.get_race_info(session)
+        fallback = False
         try:
-            weather = fetcher.get_weather_data(session)
-        except Exception:
-            logger.exception("Weather unavailable for %s %s", year, race)
-            weather = {"air_temp": None, "track_temp": None, "rainfall": None}
-        payload = normalize_race(
-            info=info, rows=fetcher.get_race_results(session), lap_data=fetcher.get_lap_data(session),
-            pits=fetcher.get_pitstop_data(session), fastest=fetcher.get_fastest_lap(session) or {}, weather=weather,
-        )
+            info = fetcher.get_race_info(session)
+            try:
+                weather = fetcher.get_weather_data(session)
+            except Exception:
+                logger.exception("Weather unavailable for %s %s", year, race)
+                weather = {"air_temp": None, "track_temp": None, "rainfall": None}
+            payload = normalize_race(
+                info=info, rows=fetcher.get_race_results(session), lap_data=fetcher.get_lap_data(session),
+                pits=fetcher.get_pitstop_data(session), fastest=fetcher.get_fastest_lap(session) or {}, weather=weather,
+            )
+        except DataNotLoadedError:
+            logger.warning("Timing data unavailable for %s %s; trying classification/lap feed", year, race)
+            payload = classification_fallback.fetch_race(year, race, session)
+            info = {"round": payload.fields.round}
+            fallback = True
+        payload, aliases = canonicalize_names(payload, year)
         sprint_attempted = has_sprint
         if has_sprint and not force_sprint:
             with SessionLocal() as lookup:
@@ -165,12 +209,18 @@ def run_pipeline(year, race, has_sprint=False, force_sprint=False, today=None) -
                 meta = lookup.get(RaceMeta, stored.race_id) if stored else None
                 sprint_attempted = _sprint_retry_due(meta, today)
         sprint = _load_sprint(year, race) if sprint_attempted else None
+        if sprint is not None:
+            sprint = replace(sprint, results=tuple(
+                row.model_copy(update={"full_name": aliases.get(row.full_name, row.full_name)})
+                for row in sprint.results
+            ))
         if sprint_attempted and (sprint is None or not sprint.results):
             logger.warning("Sprint data unavailable for %s %s; preserving any stored sprint", year, race)
         circuit_values = prepare_circuit_map(year, fetcher.get_circuit_key(session), today=today)
         with SessionLocal.begin() as db:
             store_race(db, year=year, payload=payload, circuit=circuit_values, sprint=sprint,
-                       has_sprint=has_sprint, sprint_attempted=sprint_attempted, today=today)
+                       has_sprint=has_sprint, sprint_attempted=sprint_attempted, today=today,
+                       preserve_pits=fallback)
         return True
     except Exception:
         # This is the job boundary: report a failed race to the caller/CLI.
